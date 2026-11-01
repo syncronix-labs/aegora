@@ -53,9 +53,22 @@ func toProxyRoutes(cfgRoutes []config.RouteConfig) []proxy.RouteConfig {
 			Weights:          r.Weights,
 			StripPrefix:      r.StripPrefix,
 			LBPolicy:         r.LB,
+			HealthCheck:      toHealthCheckConfig(r.HealthCheck),
 		}
 	}
 	return routes
+}
+
+// toHealthCheckConfig maps a config health check into the proxy form, or nil when disabled.
+func toHealthCheckConfig(hc *config.HealthCheckConfig) *proxy.HealthCheckConfig {
+	if hc == nil || !hc.Enabled {
+		return nil
+	}
+	return &proxy.HealthCheckConfig{
+		Path:     hc.Path,
+		Interval: hc.Interval.Duration(),
+		Timeout:  hc.Timeout.Duration(),
+	}
 }
 
 // parseLogLevel parses a log level string case-insensitively into a slog.Level.
@@ -595,8 +608,12 @@ func (r *gatewayReloader) Reload() ([]string, []string, error) {
 	r.handlerPtr.Store(&newHandler)
 
 	// The admin API reports live breaker and pool state, so it has to follow the swap:
-	// the old gateway is no longer the one answering requests.
-	r.gatewayPtr.Store(newGateway)
+	// the old gateway is no longer the one answering requests. Stop the previous
+	// gateway's active health checks; the new one owns probing from now on.
+	oldGateway := r.gatewayPtr.Swap(newGateway)
+	if oldGateway != nil {
+		oldGateway.Close()
+	}
 
 	oldQ := r.queuePtr.Swap(newQ)
 	if oldQ != nil {

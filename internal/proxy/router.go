@@ -22,6 +22,7 @@ type RouteConfig struct {
 	Weights          map[string]int
 	StripPrefix      string
 	LBPolicy         string
+	HealthCheck      *HealthCheckConfig
 }
 
 // Router matches incoming HTTP requests to configured backend routes based on
