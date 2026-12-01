@@ -3,7 +3,7 @@ module github.com/syncronix-labs/aegora
 go 1.26.4
 
 require (
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/golangci/golangci-lint v1.64.8
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.23.0
