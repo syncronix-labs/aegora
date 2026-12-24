@@ -287,6 +287,42 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
+// Observer records the outcome of the cache lookups the middleware makes. The
+// implementation lives outside this package so the cache stays independent of
+// the metrics library, which cannot be imported here: internal/metrics reaches
+// internal/proxy, and internal/proxy already imports this package.
+type Observer interface {
+	ObserveCache(route, result string)
+}
+
+// RouteNamer resolves the configured route name for a request, so a cache
+// observation carries the same label as the request metrics.
+type RouteNamer interface {
+	RouteName(r *http.Request) string
+}
+
+// options holds the optional wiring of Middleware.
+type options struct {
+	observer   Observer
+	routeNamer RouteNamer
+}
+
+// Option configures optional behaviour of Middleware.
+type Option func(*options)
+
+// WithObserver reports every cache lookup the middleware makes. routeNamer
+// supplies the route label, and both must be non-nil for anything to be
+// reported. A lookup is reported as "hit" when it was served from the store and
+// as "miss" when it went to the backend and produced a cacheable response;
+// requests and responses the cache is not allowed to touch are not reported at
+// all, because they never became a cache lookup in the first place.
+func WithObserver(observer Observer, routeNamer RouteNamer) Option {
+	return func(o *options) {
+		o.observer = observer
+		o.routeNamer = routeNamer
+	}
+}
+
 // Middleware constructs an HTTP middleware that provides response caching.
 //
 // Request Coalescing (cache stampede protection):
@@ -300,7 +336,23 @@ func etagMatches(ifNoneMatch, etag string) bool {
 // leader panics, each follower calls the downstream handler itself and observes its own
 // outcome. Failures are therefore never fanned out to other callers. Requests carrying
 // Cache-Control no-store are never cached, so they skip coalescing entirely.
-func Middleware(store Store, ttl time.Duration, maxBodyBytes int) middleware.Middleware {
+func Middleware(store Store, ttl time.Duration, maxBodyBytes int, opts ...Option) middleware.Middleware {
+	var cfg options
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	observe := func(r *http.Request, result string) {
+		if cfg.observer == nil || cfg.routeNamer == nil {
+			return
+		}
+		route := cfg.routeNamer.RouteName(r)
+		if route == "" {
+			route = "unmatched"
+		}
+		cfg.observer.ObserveCache(route, result)
+	}
+
 	return func(next http.Handler) http.Handler {
 		var group singleflight.Group
 
@@ -322,6 +374,7 @@ func Middleware(store Store, ttl time.Duration, maxBodyBytes int) middleware.Mid
 
 			// Attempt cache hit
 			if entry, hit := store.Get(cacheKey); hit {
+				observe(r, "hit")
 				serveEntry(w, r, entry, "HIT")
 				return
 			}
@@ -346,7 +399,11 @@ func Middleware(store Store, ttl time.Duration, maxBodyBytes int) middleware.Mid
 						result = (*Entry)(nil)
 					}
 				}()
-				return fetchAndStore(w, r, next, store, cacheKey, ttl, maxBodyBytes), nil
+				entry := fetchAndStore(w, r, next, store, cacheKey, ttl, maxBodyBytes)
+				if entry != nil {
+					observe(r, "miss")
+				}
+				return entry, nil
 			})
 
 			if leader {
@@ -358,10 +415,13 @@ func Middleware(store Store, ttl time.Duration, maxBodyBytes int) middleware.Mid
 
 			// Follower: share the leader's cacheable response, or fetch independently.
 			if entry, _ := v.(*Entry); entry != nil {
+				observe(r, "miss")
 				serveEntry(w, r, entry, "MISS")
 				return
 			}
-			fetchAndStore(w, r, next, store, cacheKey, ttl, maxBodyBytes)
+			if entry := fetchAndStore(w, r, next, store, cacheKey, ttl, maxBodyBytes); entry != nil {
+				observe(r, "miss")
+			}
 		})
 	}
 }
@@ -394,6 +454,39 @@ func serveEntry(w http.ResponseWriter, r *http.Request, entry *Entry, xCache str
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(entry.Body)
 	}
+}
+
+// cacheControlMaxAge returns the max-age directive of a Cache-Control header.
+// It reports false when the header carries no usable max-age, which includes a
+// value that is not a non-negative integer: the directive is then ignored
+// rather than guessed at.
+func cacheControlMaxAge(header http.Header) (time.Duration, bool) {
+	for _, value := range header.Values("Cache-Control") {
+		for _, directive := range strings.Split(value, ",") {
+			name, argument, found := strings.Cut(strings.TrimSpace(directive), "=")
+			if !found || !strings.EqualFold(strings.TrimSpace(name), "max-age") {
+				continue
+			}
+			seconds, err := strconv.Atoi(strings.Trim(strings.TrimSpace(argument), `"`))
+			if err != nil || seconds < 0 {
+				continue
+			}
+			return time.Duration(seconds) * time.Second, true
+		}
+	}
+	return 0, false
+}
+
+// effectiveTTL is how long a response may be reused: the operator's configured
+// TTL, capped by whatever the origin allowed. The configured value is a ceiling,
+// so a max-age longer than it changes nothing, and a shorter one wins because
+// serving a response past the lifetime its origin granted is a correctness bug,
+// not a tuning choice.
+func effectiveTTL(configured time.Duration, header http.Header) time.Duration {
+	if maxAge, ok := cacheControlMaxAge(header); ok && maxAge < configured {
+		return maxAge
+	}
+	return configured
 }
 
 // fetchAndStore runs the downstream handler with response buffering, stores the response
@@ -443,15 +536,20 @@ func fetchAndStore(
 		}
 
 		now := time.Now()
-		entry = &Entry{
-			Status:    rw.status,
-			Header:    rw.header.Clone(),
-			Body:      bytes.Clone(bodyBytes),
-			StoredAt:  now,
-			ExpiresAt: now.Add(ttl),
-			ETag:      etag,
+		lifetime := effectiveTTL(ttl, rw.header)
+		// A max-age of zero means the origin allows no reuse at all, so the
+		// response is served to this client but never stored.
+		if lifetime > 0 {
+			entry = &Entry{
+				Status:    rw.status,
+				Header:    rw.header.Clone(),
+				Body:      bytes.Clone(bodyBytes),
+				StoredAt:  now,
+				ExpiresAt: now.Add(lifetime),
+				ETag:      etag,
+			}
+			store.Put(cacheKey, entry)
 		}
-		store.Put(cacheKey, entry)
 	}
 
 	// Flush captured response to the client
@@ -469,6 +567,6 @@ func requestCacheKey(r *http.Request) string {
 // CacheMiddleware is an explicit alias for Middleware to support conventional naming.
 //
 //nolint:revive // name stutter is accepted for API clarity
-func CacheMiddleware(store Store, ttl time.Duration, maxBodyBytes int) middleware.Middleware {
-	return Middleware(store, ttl, maxBodyBytes)
+func CacheMiddleware(store Store, ttl time.Duration, maxBodyBytes int, opts ...Option) middleware.Middleware {
+	return Middleware(store, ttl, maxBodyBytes, opts...)
 }

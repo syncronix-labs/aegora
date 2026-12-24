@@ -31,6 +31,7 @@ import (
 	"github.com/syncronix-labs/aegora/internal/proxy"
 	"github.com/syncronix-labs/aegora/internal/queue"
 	"github.com/syncronix-labs/aegora/internal/ratelimit"
+	"github.com/syncronix-labs/aegora/internal/readiness"
 	"github.com/syncronix-labs/aegora/internal/reliability"
 	"github.com/syncronix-labs/aegora/internal/shedding"
 	"github.com/syncronix-labs/aegora/internal/tracing"
@@ -49,11 +50,26 @@ func toProxyRoutes(cfgRoutes []config.RouteConfig) []proxy.RouteConfig {
 			Methods:          r.Methods,
 			Headers:          r.Headers,
 			Targets:          r.Targets,
+			Weights:          r.Weights,
 			StripPrefix:      r.StripPrefix,
 			LBPolicy:         r.LB,
+			Timeout:          r.Timeout.Duration(),
+			HealthCheck:      toHealthCheckConfig(r.HealthCheck),
 		}
 	}
 	return routes
+}
+
+// toHealthCheckConfig maps a config health check into the proxy form, or nil when disabled.
+func toHealthCheckConfig(hc *config.HealthCheckConfig) *proxy.HealthCheckConfig {
+	if hc == nil || !hc.Enabled {
+		return nil
+	}
+	return &proxy.HealthCheckConfig{
+		Path:     hc.Path,
+		Interval: hc.Interval.Duration(),
+		Timeout:  hc.Timeout.Duration(),
+	}
 }
 
 // parseLogLevel parses a log level string case-insensitively into a slog.Level.
@@ -74,7 +90,12 @@ func parseLogLevel(level string) (slog.Level, error) {
 
 // buildMux registers health endpoints and delegates all other incoming traffic
 // to the dynamic reverse proxy gateway.
-func buildMux(gw http.Handler) *http.ServeMux {
+//
+// /livez answers only "the process is up", so it stays static. /readyz answers
+// "should this instance take traffic", which depends on the dependencies the
+// running configuration actually uses, so it is driven by the readiness set
+// collected alongside the handler.
+func buildMux(gw http.Handler, ready *readiness.Set) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
@@ -83,11 +104,7 @@ func buildMux(gw http.Handler) *http.ServeMux {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
+	mux.Handle("GET /readyz", ready.Handler(readiness.DefaultTimeout))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/livez" || r.URL.Path == "/readyz" {
@@ -103,6 +120,23 @@ func buildMux(gw http.Handler) *http.ServeMux {
 }
 
 // buildRateLimitMiddleware constructs the rate-limiting middleware based on configuration.
+// routeNamer labels cache observations with the route name the request metrics
+// use, so the two counters line up on the same label value.
+type routeNamer struct {
+	router *proxy.Router
+}
+
+// RouteName implements cache.RouteNamer.
+func (n routeNamer) RouteName(r *http.Request) string {
+	if n.router == nil {
+		return "unmatched"
+	}
+	if matched := n.router.Match(r); matched != nil && matched.Name != "" {
+		return matched.Name
+	}
+	return "unmatched"
+}
+
 func buildRateLimitMiddleware(cfg config.RateLimitConfig) middleware.Middleware {
 	var limiterFactory func() ratelimit.Limiter
 	switch cfg.Limiter {
@@ -215,15 +249,73 @@ func toReliabilityConfig(cfg config.ReliabilityConfig, baseTransport http.RoundT
 
 // buildApp constructs the HTTP handler wrapped with the middleware chain and optional admission queue.
 func buildApp(cfg *config.Config, logger *slog.Logger) (http.Handler, *queue.Queue, error) {
-	h, q, _, _, err := buildAppWithRegistry(cfg, logger, nil)
+	h, q, _, _, _, err := buildAppWithRegistry(cfg, logger, nil)
 	return h, q, err
 }
 
+// routeInfos merges the configured routes with the live state the gateway reports.
+//
+// Configuration answers "what should this route do"; only the gateway can answer "is its
+// breaker open right now, and which targets is the balancer skipping" — the two questions an
+// operator asks first during an incident. A gateway that has not reported a route yet is
+// reported as closed and up, so the response is well-formed before any traffic arrives.
+func routeInfos(activeCfg *config.Config, gw *proxy.Gateway) []admin.RouteInfo {
+	if activeCfg == nil {
+		return []admin.RouteInfo{}
+	}
+
+	live := make(map[string]proxy.RouteStatus, len(activeCfg.Routes))
+	if gw != nil {
+		for _, status := range gw.Status() {
+			live[status.Name] = status
+		}
+	}
+
+	infos := make([]admin.RouteInfo, len(activeCfg.Routes))
+	for i, r := range activeCfg.Routes {
+		info := admin.RouteInfo{
+			Name:         r.Name,
+			PathPrefix:   r.PathPrefix,
+			PathRegex:    r.PathRegex,
+			Targets:      r.Targets,
+			LBPolicy:     r.LB,
+			BreakerState: "closed",
+		}
+
+		if status, ok := live[r.Name]; ok {
+			info.BreakerState = status.BreakerState
+			info.ConsecutiveFailures = status.ConsecutiveFailures
+			info.TargetHealth = make([]admin.TargetHealth, len(status.Targets))
+			for j, target := range status.Targets {
+				info.TargetHealth[j] = admin.TargetHealth{URL: target.URL, Healthy: target.Healthy}
+			}
+		} else {
+			// Nothing has been served on this route yet, so nothing has failed either.
+			info.TargetHealth = make([]admin.TargetHealth, len(r.Targets))
+			for j, target := range r.Targets {
+				info.TargetHealth[j] = admin.TargetHealth{URL: target, Healthy: true}
+			}
+		}
+
+		infos[i] = info
+	}
+
+	return infos
+}
+
 // buildAppWithRegistry constructs the HTTP handler wrapped with the middleware chain, metrics, tracing, and optional admission queue.
-func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *prometheus.Registry) (http.Handler, *queue.Queue, *prometheus.Registry, func(context.Context) error, error) {
+//
+// The gateway it builds is returned alongside the handler because the gateway is the only
+// component that owns the live breaker and pool state the admin API reports; the handler
+// chain hides it behind middleware.
+func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *prometheus.Registry) (http.Handler, *queue.Queue, *prometheus.Registry, func(context.Context) error, *proxy.Gateway, error) {
 	if reg == nil {
 		reg = prometheus.NewRegistry()
 	}
+
+	// Dependencies are collected as the configuration is applied, so a feature
+	// that is switched off contributes no check to /readyz.
+	ready := readiness.NewSet()
 
 	var tracingShutdown func(context.Context) error
 	var tracer trace.Tracer
@@ -237,7 +329,7 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 			SampleRatio:  cfg.Observability.Tracing.SampleRatio,
 		})
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("setup tracing: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("setup tracing: %w", err)
 		}
 		tracingShutdown = shutdown
 		tracer = tp.Tracer("github.com/syncronix-labs/aegora")
@@ -250,7 +342,7 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 	rc := toReliabilityConfig(cfg.Reliability, baseTransport)
 	gw, err := proxy.NewGateway(gwRoutes, rc)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("build gateway: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("build gateway: %w", err)
 	}
 
 	var gwHandler http.Handler = gw
@@ -260,6 +352,11 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 		q = queue.NewQueue(cfg.Queue.MaxInflight, cfg.Queue.MaxQueueDepth, cd, cfg.Queue.PriorityPaths.High, cfg.Queue.PriorityPaths.Low)
 		gwHandler = q.Admit(gw)
 	}
+
+	// One Metrics instance for the whole chain: the request middleware and the
+	// cache observer have to share collectors so a hit ratio is a division on
+	// the same route label rather than a join between two registries.
+	m := metrics.New(reg)
 
 	// In-memory / multi-tier response caching: positioned between RateLimit and Queue.Admit so that
 	// hits skip queueing and backend load (the expensive parts) while per-key rate
@@ -282,29 +379,38 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 				Addr: cfg.Cache.RedisAddr,
 			})
 			pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if err := rdb.Ping(pingCtx).Err(); err != nil {
-				pingCancel()
+			pingErr := rdb.Ping(pingCtx).Err()
+			pingCancel()
+
+			if pingErr != nil {
 				logger.Warn("redis l2 cache unreachable at startup; degrading to l1-only",
 					slog.String("addr", cfg.Cache.RedisAddr),
-					slog.String("error", err.Error()),
+					slog.String("error", pingErr.Error()),
 				)
-				_ = rdb.Close()
 			} else {
-				pingCancel()
 				logger.Info("redis l2 cache connected",
 					slog.String("addr", cfg.Cache.RedisAddr),
 					slog.Duration("l2_ttl", cfg.Cache.L2TTL.Duration()),
 				)
 				cacheStore = cache.NewTieredCache(l1Cache, rdb, cfg.Cache.TTL.Duration(), cfg.Cache.L2TTL.Duration())
 			}
+
+			// The client stays open either way: a failed startup ping degrades the
+			// cache, but the configured dependency is still one this instance asked
+			// for, and an operator watching /readyz has to be able to see it down.
+			// The cache has already degraded, so a probe failure costs nothing here.
+			ready.Add("redis", func(ctx context.Context) error {
+				return rdb.Ping(ctx).Err()
+			})
 		}
 
 		// Note: CacheMiddleware requires zero modifications to support TieredCache
 		// because it programs strictly against the Store interface with the L1 TTL.
-		gwHandler = cache.CacheMiddleware(cacheStore, cfg.Cache.TTL.Duration(), cfg.Cache.MaxBodyBytes)(gwHandler)
+		gwHandler = cache.CacheMiddleware(cacheStore, cfg.Cache.TTL.Duration(), cfg.Cache.MaxBodyBytes,
+			cache.WithObserver(m, routeNamer{router: gw.Router()}))(gwHandler)
 	}
 
-	mux := buildMux(gwHandler)
+	mux := buildMux(gwHandler, ready)
 
 	mws := []middleware.Middleware{
 		middleware.Recovery(logger),
@@ -316,9 +422,22 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 	}
 
 	mws = append(mws,
-		metrics.Middleware(reg, gw.Router()),
+		m.Middleware(gw.Router()),
 		middleware.AccessLog(logger),
 	)
+
+	// CORS: answer browser preflights before shedding, rate limiting or queue
+	// capacity are spent; ordinary cross-origin responses get the headers and
+	// continue down the chain.
+	if cfg.CORS.Enabled {
+		mws = append(mws, middleware.CORS(middleware.CORSConfig{
+			Enabled:        true,
+			AllowedOrigins: cfg.CORS.AllowedOrigins,
+			AllowedMethods: cfg.CORS.AllowedMethods,
+			AllowedHeaders: cfg.CORS.AllowedHeaders,
+			MaxAge:         cfg.CORS.MaxAge.Duration(),
+		}))
+	}
 
 	// Request body limit: reject oversized bodies with 413 before they spend
 	// shedding, rate-limit, or queue capacity. Still logged and counted above.
@@ -346,7 +465,7 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 
 	chain := middleware.New(mws...)
 
-	return chain.Then(mux), q, reg, tracingShutdown, nil
+	return chain.Then(mux), q, reg, tracingShutdown, gw, nil
 }
 
 // buildHandler constructs the HTTP handler wrapped with the middleware chain.
@@ -365,17 +484,20 @@ func buildAppWithRegistry(cfg *config.Config, logger *slog.Logger, reg *promethe
 //     with their exact final status code.
 //  5. AccessLog: Positioned after Tracing and Metrics to capture the assigned request_id, and
 //     measure exact routing and handler execution latency while capturing the final HTTP status code.
-//  6. Request Body Limit (optional): Positioned after AccessLog and before Load Shedding so that
+//  6. CORS (optional): Positioned after AccessLog and before the body limit, shedding,
+//     rate limiting and queue so preflight OPTIONS is logged and counted but never spends
+//     admission capacity.
+//  7. Request Body Limit (optional): Positioned after CORS and before Load Shedding so that
 //     oversized bodies (413) are logged and counted but never consume shedding, rate-limit,
 //     or queue capacity, and never reach an upstream.
-//  7. Load Shedding (optional): Positioned immediately after the body limit and before RateLimit to shed
+//  8. Load Shedding (optional): Positioned immediately after the body limit and before RateLimit to shed
 //     globally before spending per-key rate-limit budget or queue capacity.
-//  8. RateLimit (optional): Positioned between Load Shedding and Cache / mux / gateway to enforce
+//  9. RateLimit (optional): Positioned between Load Shedding and Cache / mux / gateway to enforce
 //     per-key rate limits uniformly on all incoming requests. Routes with a rate_limit override
 //     use their own limiter (matched with the same router as the gateway); others use the global one.
-//  9. Cache (optional): Positioned between RateLimit and Queue.Admit so that hits skip
+//  10. Cache (optional): Positioned between RateLimit and Queue.Admit so that hits skip
 //     queueing and backend load (the expensive parts) while per-key rate limiting still applies uniformly.
-//  10. Queue Admission (optional): Positioned between Cache and the upstream gateway to enforce
+//  11. Queue Admission (optional): Positioned between Cache and the upstream gateway to enforce
 //     concurrency limits and CoDel bufferbloat drops on traffic routed to backend targets, while
 //     bypassing /livez and /readyz health probes.
 func buildHandler(cfg *config.Config, logger *slog.Logger) (http.Handler, error) {
@@ -391,7 +513,7 @@ func buildHandler(cfg *config.Config, logger *slog.Logger) (http.Handler, error)
 
 // buildHandlerWithRegistry constructs the HTTP handler using an explicitly provided Prometheus registry.
 func buildHandlerWithRegistry(cfg *config.Config, logger *slog.Logger, reg *prometheus.Registry) (http.Handler, error) {
-	h, q, _, _, err := buildAppWithRegistry(cfg, logger, reg)
+	h, q, _, _, _, err := buildAppWithRegistry(cfg, logger, reg)
 	if err != nil {
 		return nil, err
 	}
@@ -428,6 +550,7 @@ type gatewayReloader struct {
 	currentConfig atomic.Pointer[config.Config]
 	handlerPtr    atomic.Pointer[http.Handler]
 	queuePtr      atomic.Pointer[queue.Queue]
+	gatewayPtr    atomic.Pointer[proxy.Gateway]
 }
 
 func newGatewayReloader(
@@ -435,6 +558,7 @@ func newGatewayReloader(
 	initialCfg *config.Config,
 	initialHandler http.Handler,
 	initialQ *queue.Queue,
+	initialGateway *proxy.Gateway,
 	logger *slog.Logger,
 	reg *prometheus.Registry,
 	levelVar *slog.LevelVar,
@@ -448,6 +572,7 @@ func newGatewayReloader(
 	r.currentConfig.Store(initialCfg)
 	r.handlerPtr.Store(&initialHandler)
 	r.queuePtr.Store(initialQ)
+	r.gatewayPtr.Store(initialGateway)
 	return r
 }
 
@@ -471,7 +596,7 @@ func (r *gatewayReloader) Reload() ([]string, []string, error) {
 		return nil, nil, fmt.Errorf("config reload: %w", err)
 	}
 
-	newHandler, newQ, _, _, err := buildAppWithRegistry(newCfg, r.logger, r.reg)
+	newHandler, newQ, _, _, newGateway, err := buildAppWithRegistry(newCfg, r.logger, r.reg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("rebuild gateway: %w", err)
 	}
@@ -482,6 +607,14 @@ func (r *gatewayReloader) Reload() ([]string, []string, error) {
 
 	// Atomically swap the serving handler
 	r.handlerPtr.Store(&newHandler)
+
+	// The admin API reports live breaker and pool state, so it has to follow the swap:
+	// the old gateway is no longer the one answering requests. Stop the previous
+	// gateway's active health checks; the new one owns probing from now on.
+	oldGateway := r.gatewayPtr.Swap(newGateway)
+	if oldGateway != nil {
+		oldGateway.Close()
+	}
 
 	oldQ := r.queuePtr.Swap(newQ)
 	if oldQ != nil {
@@ -582,6 +715,16 @@ func runCheckConfig(path string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// serveGateway starts the primary listener, using TLS when the config names a
+// certificate and key. ListenAndServeTLS reports an unreadable file, so a bad
+// path fails startup instead of falling back to HTTP.
+func serveGateway(server *http.Server, cfg *config.Config) error {
+	if cfg.Server.TLSCertFile != "" {
+		return server.ListenAndServeTLS(cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile)
+	}
+	return server.ListenAndServe()
+}
+
 func main() {
 	var configPath string
 	showVersion := flag.Bool("version", false, "print the Aegora version and exit")
@@ -619,7 +762,7 @@ func main() {
 	levelVar.Set(lvl)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: levelVar}))
 
-	handler, q, reg, tracingShutdown, err := buildAppWithRegistry(cfg, logger, nil)
+	handler, q, reg, tracingShutdown, gateway, err := buildAppWithRegistry(cfg, logger, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error building handler: %v\n", err)
 		os.Exit(1)
@@ -628,7 +771,7 @@ func main() {
 		q.Start()
 	}
 
-	reloader := newGatewayReloader(configPath, cfg, handler, q, logger, reg, levelVar)
+	reloader := newGatewayReloader(configPath, cfg, handler, q, gateway, logger, reg, levelVar)
 
 	server := &http.Server{
 		Addr:         cfg.Server.Addr,
@@ -659,21 +802,7 @@ func main() {
 	}
 
 	routesFn := func() []admin.RouteInfo {
-		activeCfg := reloader.currentConfig.Load()
-		if activeCfg == nil {
-			return []admin.RouteInfo{}
-		}
-		infos := make([]admin.RouteInfo, len(activeCfg.Routes))
-		for i, r := range activeCfg.Routes {
-			infos[i] = admin.RouteInfo{
-				Name:       r.Name,
-				PathPrefix: r.PathPrefix,
-				PathRegex:  r.PathRegex,
-				Targets:    r.Targets,
-				LBPolicy:   r.LB,
-			}
-		}
-		return infos
+		return routeInfos(reloader.currentConfig.Load(), reloader.gatewayPtr.Load())
 	}
 
 	configFn := func() admin.ConfigSnapshot {
@@ -766,7 +895,7 @@ func main() {
 		close(shutdownDone)
 	}()
 
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveGateway(server, cfg); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server error", slog.String("error", err.Error()))
 		os.Exit(1)
 	}

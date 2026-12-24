@@ -41,11 +41,15 @@ Defines data-plane network binding and connection timeouts for the primary gatew
 | `write_timeout` | Duration | none (required) | No (Restart) | Maximum duration before timing out writes of the response (for example, `"30s"`). Must be positive. |
 | `idle_timeout` | Duration | none (required) | No (Restart) | Maximum amount of time to wait for the next request when keep-alives are enabled (for example, `"60s"`). Must be positive. |
 | `max_request_body_bytes` | int64 | `0` (unlimited) | Yes | Maximum request body size in bytes (for example, `10485760` for 10 MB). Requests exceeding it are rejected with `413 {"error":"request body too large"}` and never reach the queue or upstream. Must be non-negative. |
+| `tls_cert_file` | string | none | No (Restart) | Path to a PEM certificate chain. Set together with `tls_key_file` to serve the primary listener over HTTPS. Setting it alone fails validation. |
+| `tls_key_file` | string | none | No (Restart) | Path to the PEM private key matching `tls_cert_file`. Both files are read at startup; an unreadable file fails startup instead of falling back to HTTP. |
 
 Request body limit behavior:
 - A declared `Content-Length` above the limit is rejected immediately, before admission queueing or proxying.
 - Bodies without a declared length (chunked transfer encoding) are cut off once they exceed the limit, and the gateway responds with `413`.
 - Rejections are still recorded by metrics and the access log.
+
+TLS applies to the primary listener only. The admin server (`admin.addr`) and the metrics listener (`observability.metrics_addr`) remain plain HTTP; terminate TLS for those separately if they are exposed beyond localhost.
 
 Environment variable overrides:
 - `AEGORA_SERVER_ADDR`
@@ -69,7 +73,65 @@ An array of route definitions. At least one route is required.
 | `targets` | []string | none (required) | Yes | List of upstream target base URLs (for example, `["http://backend-1:8081", "http://backend-2:8082"]`). Must be valid URLs with scheme and host. |
 | `strip_prefix` | string | `""` | Yes | Optional path prefix to remove before forwarding to upstreams. If specified, must start with `"/"`. |
 | `lb` | string | `"round_robin"` | Yes | Load balancing policy across targets: `"round_robin"` or `"least_connections"`. |
+| `weights` | map[string]int | `{}` | Yes | Optional per-target traffic weights keyed by target URL. Only valid with `lb: "round_robin"`. Every weight must be positive; targets without an entry default to 1. |
+| `timeout` | Duration | none (no timeout) | Yes | Optional per-route timeout for the whole outbound exchange (for example, `"5s"`). Unset or zero keeps the current behavior; when set, an upstream that exceeds it aborts and the client receives the gateway's 502 response. Must be non-negative. |
+| `health_check` | object | none (disabled) | Yes | Optional active health checking for this route's targets. See [Active Health Checking](#active-health-checking). |
 | `rate_limit` | object | none (inherits global) | Yes | Optional per-route override of the global `rate_limit` block. See [Per-Route Overrides](#per-route-overrides). |
+
+**Upstream timeout**: `timeout` bounds the entire outbound exchange, including the response body transfer, not just the time to first byte. Set it above the slowest healthy response time for that route, because a legitimately long download is also cut when the deadline fires. A timed-out attempt is a transport error, so the configured retry policy decides whether another attempt happens.
+
+### Weighted Round-Robin
+
+When `weights` is set, the route uses smooth weighted round-robin (the nginx algorithm): each healthy target's current weight grows by its configured weight, the highest current weight is selected, and the total of the healthy weights is subtracted from the winner. Traffic is therefore interleaved evenly in proportion to the weights rather than sent in bursts.
+
+```yaml
+routes:
+  - name: "api"
+    path_prefix: "/api"
+    lb: "round_robin"
+    targets:
+      - "http://api-canary:8080"
+      - "http://api-stable:8080"
+    weights:
+      "http://api-canary:8080": 1     # ~10% of requests
+      "http://api-stable:8080": 9     # ~90% of requests
+```
+
+Behavior:
+- Weights are keyed by the exact target URL string; a key that does not appear in `targets` is rejected at load time, as is a non-positive weight.
+- `weights` is rejected when `lb` is `"least_connections"`.
+- Unhealthy targets are skipped and their share is redistributed across the remaining healthy targets for the duration of their cooldown.
+- If every target has weight 1, the gateway uses the regular round-robin path with no extra synchronization.
+
+### Active Health Checking
+
+By default, target health is passive: a dead backend is discovered by a failed client request, and it stays out of rotation for the failure cooldown. A route can opt into active checks that probe each target on a fixed interval, so a down target is removed before clients pay for it and a recovered target is restored without waiting for the cooldown.
+
+```yaml
+routes:
+  - name: "api"
+    path_prefix: "/api"
+    targets: ["http://api-1:8080", "http://api-2:8080"]
+    health_check:
+      enabled: true
+      path: "/livez"
+      interval: "10s"
+      timeout: "2s"
+```
+
+| Field | Type | Default | Reloadable | Description |
+|---|---|---|---|---|
+| `enabled` | bool | `false` | Yes | Enables active probing for the route's targets. |
+| `path` | string | `"/livez"` | Yes | Request path probed on each target. Must start with `"/"`. |
+| `interval` | Duration | `"10s"` | Yes | Time between probe rounds. Must be positive. |
+| `timeout` | Duration | `"2s"` | Yes | Per-probe request timeout. Must be positive and shorter than `interval`. |
+
+Behavior:
+- A probe is a `GET` to `path` on each target. A `2xx` response marks the target up; a timeout, transport error, or any other status marks it down.
+- The first probe round runs immediately after startup or reload, so a target that is already down does not receive client traffic.
+- A target is selected only when both mechanisms agree: it must be up actively and not in a passive failure cooldown. A successful active probe also clears the passive cooldown, so recovery does not wait for the cooldown timer; a client-visible failure still removes a target immediately.
+- If every target is down, requests to the route return `502` with `all upstreams unavailable` until a probe succeeds.
+- Probing is per route and stops when the gateway is replaced by a hot reload.
 
 ---
 
@@ -85,6 +147,10 @@ Protects backends against abusive clients and sudden volume spikes.
 | `window` | Duration | none (required for sliding_window) | Yes | Moving time window duration (for example, `"1m"`). Must be positive. |
 | `refill_per_second` | float64 | none (required for token_bucket) | Yes | Token refill rate per second for token bucket limiters. Must be positive. |
 | `key` | string | `"ip"` | Yes | Partition key for rate limit buckets: `"ip"` (client remote IP) or `"api_key"` (`X-API-Key` or `Authorization` header). |
+
+### Redis-backed limiters
+
+The `internal/ratelimit` package also ships Redis-backed implementations of both algorithms for deployments that must share limit state across gateway replicas: `ratelimit.NewRedisLimiter` (sliding window) and `ratelimit.NewRedisTokenBucket` (token bucket). Both execute one atomic Lua script per request, derive the clock from Redis `TIME` so replica clock skew cannot widen a window or skip a refill, share the `aegora:rl` key prefix, and fail open when Redis is unreachable. These are library types; the `rate_limit` block above currently selects the in-memory implementations.
 
 ### Per-Route Overrides
 
@@ -225,3 +291,33 @@ Configures the administrative management HTTP server.
 Environment variable overrides:
 - `AEGORA_ADMIN_ENABLED`
 - `AEGORA_ADMIN_ADDR`
+
+---
+
+## 10. CORS (`cors`)
+
+Configures cross-origin response headers and preflight handling for browser clients. Disabled by default; when disabled, responses are unchanged.
+
+| Field | Type | Default | Reloadable | Description |
+|---|---|---|---|---|
+| `enabled` | bool | `false` | Yes | Enables CORS headers and preflight handling. |
+| `allowed_origins` | []string | none (required if enabled) | Yes | Exact origins allowed (for example, `"https://app.example.com"`), or `"*"` for any origin. |
+| `allowed_methods` | []string | `GET, POST, PUT, PATCH, DELETE, OPTIONS` | Yes | Methods advertised in `Access-Control-Allow-Methods` on preflight. |
+| `allowed_headers` | []string | echo requested | Yes | Headers advertised in `Access-Control-Allow-Headers`. When empty, the request's `Access-Control-Request-Headers` value is echoed. |
+| `max_age` | Duration | `0` | Yes | How long a browser may cache a preflight result (for example, `"1h"`). Emitted as `Access-Control-Max-Age` in seconds; zero omits the header. |
+
+Behavior:
+- Preflight `OPTIONS` requests (those carrying `Access-Control-Request-Method`) are answered with `204` before shedding, rate limiting and queue admission, so they never consume admission capacity.
+- A request from an origin that is not allowed passes through unchanged without CORS headers; the browser then blocks the response.
+- Restricted origins receive `Vary: Origin` so a cached response is never served to a different origin.
+- `Access-Control-Allow-Credentials` is not set: this implementation covers public APIs, not cookie-authenticated cross-origin requests.
+
+```yaml
+cors:
+  enabled: true
+  allowed_origins:
+    - "https://app.example.com"
+  allowed_methods: ["GET", "POST", "OPTIONS"]
+  allowed_headers: ["Authorization", "Content-Type"]
+  max_age: "1h"
+```

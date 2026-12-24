@@ -139,14 +139,16 @@ Config loads once at startup from `aegora.yaml`. Edits take effect only after `P
 ### Routing
 
 - **Path Matching**: Prefix and regex route matching with HTTP method and header constraints.
-- **Load Balancing**: Round-robin and least-connections upstream selection.
+- **Load Balancing**: Round-robin, weighted round-robin and least-connections upstream selection.
 - **Passive Health Checking**: Target failure detection with automatic recovery.
+- **Active Health Checking**: Opt-in periodic probes that remove failing targets before client traffic reaches them and restore recovered ones without waiting for a cooldown.
 - **Path Rewriting**: Optional prefix stripping before forwarding to upstreams.
+- **CORS**: Configurable cross-origin resource sharing for browser clients.
 
 ### Resilience
 
 - **Rate Limiting**: Sliding window and token bucket limiters by client IP or API key, with in-memory or Redis backends.
-- **Circuit Breaker**: Closed, open, and half-open state machine per route.
+- **Circuit Breaker**: Closed, open, and half-open state machine per route, with Retry-After headers on 503 responses so clients back off politely.
 - **Retry Policies**: Idempotent request retries with exponential backoff and full jitter.
 - **Priority Queues**: Multi-level admission queues (high, normal, low) via path rules or `X-Priority` headers.
 - **CoDel Active Queue Management**: Controlled Delay drop logic to mitigate bufferbloat.
@@ -157,16 +159,20 @@ Config loads once at startup from `aegora.yaml`. Edits take effect only after `P
 - **Multi-Tier Caching**: In-memory L1 cache with distributed Redis L2 storage.
 - **Conditional Validation**: `ETag` generation and `If-None-Match` 304 evaluation.
 - **Safe Cache Semantics**: Automatic bypass on `Authorization`, `no-store`, or `Set-Cookie`.
+- **Cache Metrics**: Hit and miss counters exported to Prometheus.
+- **Max-Age Cap**: A configurable ceiling on cached response lifetime, so a long upstream max-age cannot pin stale content.
 
 ### Observability
 
 - **Prometheus Metrics**: `/metrics` endpoint with RED method counters, duration histograms, and inflight gauges.
+- **Drop Counters**: Prometheus counters for shed and dropped requests, so overload decisions are visible instead of silent.
 - **OpenTelemetry Tracing**: W3C tracecontext propagation with stdout or OTLP exporters and configurable sampling.
 - **Structured Logging**: `log/slog` output with request IDs, status codes, latency, and client details.
 
 ### Operations
 
 - **Admin API**: Dedicated HTTP listener on port `9091` for health checks, route queries, and configuration snapshots.
+- **Readiness Checks**: /readyz reports dependency status, so orchestrators only route traffic when upstreams and backing stores are reachable.
 - **Hot Reload**: Atomic configuration reload via `POST /admin/reload` without dropping connections.
 - **Container Packaging**: Multi-stage Dockerfile and Docker Compose environment.
 
@@ -193,6 +199,10 @@ The Dockerfile accepts a `VERSION` build argument (default `dev`) that is stampe
 ```bash
 docker build -f deployments/Dockerfile --build-arg VERSION=v0.1.0 -t aegora:v0.1.0 .
 ```
+
+### Container Health Check
+
+The image defines a `HEALTHCHECK` that probes `http://127.0.0.1:8080/livez` from inside the container using the BusyBox `wget` applet, which is already part of the Alpine base image. The probe assumes the gateway listens on port `8080` inside the container: if you change `server.addr` to another port, override the image health check to point at that port, or the container will report `unhealthy` while the gateway is still serving traffic. A 10-second start period lets a slow start finish before failed probes count against the retry budget.
 
 ### Verify Operations
 
@@ -304,9 +314,11 @@ Aegora provides a separate administrative server listening on port `9091` by def
 | Method | Path            | Purpose                                                                      |
 | ------ | --------------- | ---------------------------------------------------------------------------- |
 | `GET`  | `/admin/health` | Liveness verification and binary build version                               |
-| `GET`  | `/admin/routes` | JSON array of active route rules, match prefixes, target pools, and policies |
+| `GET`  | `/admin/routes` | JSON array of active route rules, policies, live breaker state, and target health |
 | `GET`  | `/admin/config` | Runtime snapshot of the active server configuration                          |
 | `POST` | `/admin/reload` | Trigger hot reload of configuration from disk without downtime               |
+
+`GET /admin/routes` merges the static route configuration with the live state owned by the gateway: `breaker_state` (`closed`, `open`, or `half_open`) and `consecutive_failures` per route, plus `target_health` per upstream target, where `healthy` is false while a failed target is in its cooldown. The response is read-only and safe to poll during an incident.
 
 Example configuration reload trigger:
 
@@ -370,6 +382,7 @@ Contribution guidelines:
 - Keep pull requests focused: one feature or bugfix per PR.
 - Do not squash-merge; maintain individual commit history with conventional commit messages.
 - Any PR that adds or changes a config field must update [docs/configuration.md](docs/configuration.md) in the same PR.
+- Fuzz targets cover the parsers that face untrusted input.
 
 ---
 

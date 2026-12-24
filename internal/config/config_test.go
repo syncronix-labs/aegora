@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -156,6 +157,62 @@ func TestValidate_MutatedNegativeCases(t *testing.T) {
 			wantFieldInErr: "server.max_request_body_bytes",
 		},
 		{
+			name: "cors enabled without origins",
+			mutate: func(c *config.Config) {
+				c.CORS.Enabled = true
+			},
+			wantFieldInErr: "cors.allowed_origins",
+		},
+		{
+			name: "cors empty origin",
+			mutate: func(c *config.Config) {
+				c.CORS.Enabled = true
+				c.CORS.AllowedOrigins = []string{"https://app.example.com", " "}
+			},
+			wantFieldInErr: "cors.allowed_origins[1]",
+		},
+		{
+			name: "cors empty method",
+			mutate: func(c *config.Config) {
+				c.CORS.Enabled = true
+				c.CORS.AllowedOrigins = []string{"https://app.example.com"}
+				c.CORS.AllowedMethods = []string{"GET", ""}
+			},
+			wantFieldInErr: "cors.allowed_methods[1]",
+		},
+		{
+			name: "cors empty header",
+			mutate: func(c *config.Config) {
+				c.CORS.Enabled = true
+				c.CORS.AllowedOrigins = []string{"https://app.example.com"}
+				c.CORS.AllowedHeaders = []string{" "}
+			},
+			wantFieldInErr: "cors.allowed_headers[0]",
+		},
+		{
+			name: "cors negative max age",
+			mutate: func(c *config.Config) {
+				c.CORS.Enabled = true
+				c.CORS.AllowedOrigins = []string{"https://app.example.com"}
+				c.CORS.MaxAge = -1
+			},
+			wantFieldInErr: "cors.max_age",
+		},
+		{
+			name: "tls cert without key",
+			mutate: func(c *config.Config) {
+				c.Server.TLSCertFile = "server.crt"
+			},
+			wantFieldInErr: "server.tls_key_file",
+		},
+		{
+			name: "tls key without cert",
+			mutate: func(c *config.Config) {
+				c.Server.TLSKeyFile = "server.key"
+			},
+			wantFieldInErr: "server.tls_cert_file",
+		},
+		{
 			name: "zero routes configured",
 			mutate: func(c *config.Config) {
 				c.Routes = nil
@@ -224,6 +281,71 @@ func TestValidate_MutatedNegativeCases(t *testing.T) {
 			wantFieldInErr: "routes[0].lb",
 		},
 		{
+			name: "weights with least_connections policy",
+			mutate: func(c *config.Config) {
+				c.Routes[0].LB = "least_connections"
+				c.Routes[0].Weights = map[string]int{c.Routes[0].Targets[0]: 2}
+			},
+			wantFieldInErr: "routes[0].weights",
+		},
+		{
+			name: "weight for unknown target",
+			mutate: func(c *config.Config) {
+				c.Routes[0].Weights = map[string]int{"http://127.0.0.1:9999": 2}
+			},
+			wantFieldInErr: "routes[0].weights",
+		},
+		{
+			name: "non-positive weight",
+			mutate: func(c *config.Config) {
+				c.Routes[0].Weights = map[string]int{c.Routes[0].Targets[0]: 0}
+			},
+			wantFieldInErr: "routes[0].weights",
+		},
+		{
+			name: "negative route timeout",
+			mutate: func(c *config.Config) {
+				c.Routes[0].Timeout = config.Duration(-1)
+			},
+			wantFieldInErr: "routes[0].timeout",
+		},
+		{
+			name: "health check path without leading slash",
+			mutate: func(c *config.Config) {
+				c.Routes[0].HealthCheck = &config.HealthCheckConfig{
+					Enabled:  true,
+					Path:     "livez",
+					Interval: config.Duration(10 * time.Second),
+					Timeout:  config.Duration(2 * time.Second),
+				}
+			},
+			wantFieldInErr: "routes[0].health_check.path",
+		},
+		{
+			name: "negative health check interval",
+			mutate: func(c *config.Config) {
+				c.Routes[0].HealthCheck = &config.HealthCheckConfig{
+					Enabled:  true,
+					Path:     "/livez",
+					Interval: config.Duration(-time.Second),
+					Timeout:  config.Duration(2 * time.Second),
+				}
+			},
+			wantFieldInErr: "routes[0].health_check.interval",
+		},
+		{
+			name: "health check timeout not shorter than interval",
+			mutate: func(c *config.Config) {
+				c.Routes[0].HealthCheck = &config.HealthCheckConfig{
+					Enabled:  true,
+					Path:     "/livez",
+					Interval: config.Duration(time.Second),
+					Timeout:  config.Duration(time.Second),
+				}
+			},
+			wantFieldInErr: "routes[0].health_check.timeout",
+		},
+		{
 			name: "invalid metrics_addr missing port",
 			mutate: func(c *config.Config) {
 				c.Observability.MetricsAddr = "127.0.0.1"
@@ -262,6 +384,82 @@ func TestLoad_MissingFile(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "config: read file") {
 		t.Fatalf("expected error to mention reading file, got: %v", err)
+	}
+}
+
+func TestLoad_TLSServerYAML(t *testing.T) {
+	const raw = `
+server:
+  addr: "127.0.0.1:8443"
+  read_timeout: "15s"
+  write_timeout: "30s"
+  idle_timeout: "60s"
+  tls_cert_file: "/etc/aegora/server.crt"
+  tls_key_file: "/etc/aegora/server.key"
+routes:
+  - name: api
+    path_prefix: /api
+    targets:
+      - "http://127.0.0.1:8081"
+observability:
+  log_level: info
+`
+	path := filepath.Join(t.TempDir(), "tls.yaml")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load() unexpected error: %v", err)
+	}
+	if cfg.Server.TLSCertFile != "/etc/aegora/server.crt" {
+		t.Fatalf("TLSCertFile = %q", cfg.Server.TLSCertFile)
+	}
+	if cfg.Server.TLSKeyFile != "/etc/aegora/server.key" {
+		t.Fatalf("TLSKeyFile = %q", cfg.Server.TLSKeyFile)
+	}
+}
+
+func TestLoad_CORSYAML(t *testing.T) {
+	const raw = `
+server:
+  addr: "127.0.0.1:8080"
+  read_timeout: "15s"
+  write_timeout: "30s"
+  idle_timeout: "60s"
+routes:
+  - name: api
+    path_prefix: /api
+    targets:
+      - "http://127.0.0.1:8081"
+observability:
+  log_level: info
+cors:
+  enabled: true
+  allowed_origins:
+    - "https://app.example.com"
+  allowed_methods: ["GET", "POST"]
+  allowed_headers: ["Authorization"]
+  max_age: "1h"
+`
+	path := filepath.Join(t.TempDir(), "cors.yaml")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load() unexpected error: %v", err)
+	}
+	if !cfg.CORS.Enabled {
+		t.Fatal("CORS.Enabled = false")
+	}
+	if len(cfg.CORS.AllowedOrigins) != 1 || cfg.CORS.AllowedOrigins[0] != "https://app.example.com" {
+		t.Fatalf("AllowedOrigins = %v", cfg.CORS.AllowedOrigins)
+	}
+	if cfg.CORS.MaxAge.Duration() != time.Hour {
+		t.Fatalf("MaxAge = %v", cfg.CORS.MaxAge.Duration())
 	}
 }
 
@@ -1600,5 +1798,110 @@ rate_limit:
 	}
 	if cfg.Routes[2].HasRateLimitOverride() {
 		t.Fatal("api route should have no override")
+	}
+}
+
+func TestLoad_RouteWeightsYAML(t *testing.T) {
+	path := t.TempDir() + "/aegora.yaml"
+	data := `
+server:
+  addr: "127.0.0.1:8080"
+  read_timeout: "15s"
+  write_timeout: "30s"
+  idle_timeout: "60s"
+routes:
+  - name: "api"
+    path_prefix: "/api"
+    targets: ["http://127.0.0.1:8081", "http://127.0.0.1:8082"]
+    lb: "round_robin"
+    weights:
+      "http://127.0.0.1:8081": 3
+      "http://127.0.0.1:8082": 1
+observability:
+  log_level: "info"
+`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load() unexpected error: %v", err)
+	}
+
+	want := map[string]int{"http://127.0.0.1:8081": 3, "http://127.0.0.1:8082": 1}
+	if !reflect.DeepEqual(cfg.Routes[0].Weights, want) {
+		t.Fatalf("weights = %v, want %v", cfg.Routes[0].Weights, want)
+	}
+}
+
+func TestLoad_RouteTimeoutYAML(t *testing.T) {
+	path := t.TempDir() + "/aegora.yaml"
+	data := `
+server:
+  addr: "127.0.0.1:8080"
+  read_timeout: "15s"
+  write_timeout: "30s"
+  idle_timeout: "60s"
+routes:
+  - name: "api"
+    path_prefix: "/"
+    targets: ["http://127.0.0.1:8081"]
+    timeout: "2s"
+observability:
+  log_level: "info"
+  metrics_addr: "127.0.0.1:9090"
+`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load() unexpected error: %v", err)
+	}
+	if got := cfg.Routes[0].Timeout; got != config.Duration(2*time.Second) {
+		t.Fatalf("route timeout = %v, want 2s", got)
+	}
+}
+
+func TestLoad_HealthCheckDefaultsYAML(t *testing.T) {
+	path := t.TempDir() + "/aegora.yaml"
+	data := `
+server:
+  addr: "127.0.0.1:8080"
+  read_timeout: "15s"
+  write_timeout: "30s"
+  idle_timeout: "60s"
+routes:
+  - name: "api"
+    path_prefix: "/api"
+    targets: ["http://127.0.0.1:8081"]
+    health_check:
+      enabled: true
+observability:
+  log_level: "info"
+`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load() unexpected error: %v", err)
+	}
+
+	hc := cfg.Routes[0].HealthCheck
+	if hc == nil || !hc.Enabled {
+		t.Fatalf("health check = %+v, want enabled", hc)
+	}
+	if hc.Path != "/livez" {
+		t.Fatalf("path = %q, want /livez", hc.Path)
+	}
+	if hc.Interval != config.Duration(10*time.Second) {
+		t.Fatalf("interval = %s, want 10s", hc.Interval)
+	}
+	if hc.Timeout != config.Duration(2*time.Second) {
+		t.Fatalf("timeout = %s, want 2s", hc.Timeout)
 	}
 }
