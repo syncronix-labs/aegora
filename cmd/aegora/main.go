@@ -53,6 +53,7 @@ func toProxyRoutes(cfgRoutes []config.RouteConfig) []proxy.RouteConfig {
 			Weights:          r.Weights,
 			StripPrefix:      r.StripPrefix,
 			LBPolicy:         r.LB,
+			Timeout:          r.Timeout.Duration(),
 		}
 	}
 	return routes
