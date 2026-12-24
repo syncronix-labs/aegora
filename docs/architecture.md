@@ -20,6 +20,8 @@ Extracts incoming W3C tracecontext headers (`traceparent`, `tracestate`) and sta
 ### 4. Metrics
 Instruments the RED method (Rate, Errors, Duration) and in-flight request gauges using Prometheus collectors. It wraps the response writer to capture status codes and measure total processing duration. Positioned above shedding and rate limiting, it records every request attempt, including early 503 load-shed drops and 429 rate-limit rejections.
 
+The same package also exports `aegora_cache_requests_total`, a counter of cache lookups labelled by route and result (`hit` or `miss`). The response cache reports into it through an observer interface rather than a direct import, so the cache package keeps no dependency on the metrics stack. A request the cache does not serve — a non-idempotent method, an authorised request, or a response it declines to store — records no result.
+
 ### 5. AccessLog
 Emits a structured JSON log entry via `log/slog` once request processing concludes. It captures the client IP, HTTP method, URL path, matched route name, final status code, request duration, and assigned request ID. It sits after telemetry wrappers so it can inspect the final response state delivered to the client.
 
@@ -45,11 +47,19 @@ Matches requests against configured routes via prefix or regular expression rule
 ### Circuit Breaker Outside the Retry Loop
 The circuit breaker sits outside the retry transport, wrapping the entire retry execution. This guarantees that the circuit breaker records the final outcome of the retry cycle rather than individual transient network glitches. If a request fails on attempt 1 but succeeds on attempt 2, the breaker records a success. The breaker only registers a failure and trips open if all configured retry attempts fail, preventing premature circuit trips on recoverable hiccups.
 
+### Backoff Signals on Rejection
+Every 503 the gateway generates itself carries a `Retry-After` header, but the value is derived from what actually knows when the rejection will end. Load shedding sends a fixed one second because its control loop re-evaluates continuously. The circuit breaker sends the remainder of its current cooldown, rounded up to whole seconds, because that is the exact point at which a half-open probe will be admitted. A client that retries earlier than that is refused again, so the header is the difference between a backoff and a thundering herd. Errors that carry no such knowledge, such as a 502 for an unreachable upstream, deliberately send no `Retry-After` at all rather than inventing one.
+
 ### Cache After Rate Limiting
 The caching middleware is deliberately positioned after the rate limiting layer. This ensures that client rate limits and quotas apply uniformly across all incoming traffic, preventing malicious or runaway clients from overwhelming gateway memory bandwidth with rapid cache lookups. Once allowed, cache hits return immediately in under 300 nanoseconds, bypassing the admission queue, connection pools, and backend servers.
 
 ### Shedding Before Downstream Queues
 Adaptive load shedding executes before the admission queue, rate limit token expenditure, and proxy layers. Dropping traffic at the earliest point during a latency crisis is the cheapest operation the gateway can perform. It avoids wasting rate limit budget on requests that would eventually time out, eliminates queue lock contention, and preserves backend capacity for critical endpoints.
+
+### Readiness Reflects Configured Dependencies
+`/livez` is a static 200 that answers only "the process is up", so an orchestrator never restarts a healthy gateway because a dependency is down. `/readyz` answers the other question: are the dependencies this configuration actually uses reachable right now. The check set is collected as the configuration is applied, so a feature that is switched off contributes nothing to it, and it is rebuilt with the handler on `POST /admin/reload` rather than captured once at process start. Today the only check is a Redis ping, registered when the L2 cache is enabled.
+
+Probes run concurrently under a 500ms budget and report per dependency: `{"status":"not ready","checks":{"redis":"error: ..."}}`. A probe that overruns the budget fails rather than being waited on, so a dependency that accepts a connection and then goes silent cannot hold the endpoint open. The Redis client stays open even when the startup ping fails and the cache degrades to L1-only, because the configured dependency is still down and that has to be visible to an operator. Upstream backends are deliberately not checked: they fail independently per route, and the pool plus circuit breaker already handle that without taking a healthy gateway out of rotation.
 
 ### Atomic Handler Swap for Hot Reload
 Configuration hot reloading via `POST /admin/reload` creates an entirely new HTTP handler and middleware pipeline in memory. Once validated and constructed, the new pipeline is swapped into active service via `sync/atomic`. In-flight requests continue executing against the old handler and drain naturally, while all incoming requests immediately route through the new handler without dropped connections or mutex bottlenecks on the hot path.

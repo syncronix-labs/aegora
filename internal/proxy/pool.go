@@ -16,16 +16,30 @@ import (
 type Pool struct {
 	targets        []*url.URL
 	policy         string
+	weights        []int
+	weighted       bool
+	wrrMu          sync.Mutex
+	currentWeights []int
 	counter        atomic.Uint64
 	inFlight       []atomic.Int64
 	mu             sync.RWMutex
 	unhealthyUntil []time.Time
-	cooldown       time.Duration
+	// activeUp is the active health-check verdict per target. Targets start up and are
+	// only changed by an active checker; routes without health checks never touch it.
+	activeUp []bool
+	cooldown time.Duration
 }
 
 // NewPool parses target URLs, validates the load balancing policy, and initializes
 // an upstream pool with a default 30-second failure cooldown.
 func NewPool(targets []string, policy string) (*Pool, error) {
+	return NewPoolWithWeights(targets, policy, nil)
+}
+
+// NewPoolWithWeights initializes a pool with optional per-target weights keyed by
+// target URL. Weights must be positive, are only supported with the round_robin
+// policy, and default to 1 for targets without an entry.
+func NewPoolWithWeights(targets []string, policy string, weights map[string]int) (*Pool, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("pool: must have at least one target")
 	}
@@ -49,11 +63,47 @@ func NewPool(targets []string, policy string) (*Pool, error) {
 		return nil, fmt.Errorf("pool: unsupported load balancing policy %q", policy)
 	}
 
+	parsedWeights := make([]int, len(parsedTargets))
+	for i := range parsedWeights {
+		parsedWeights[i] = 1
+	}
+	weighted := false
+	if len(weights) > 0 {
+		if policy != "round_robin" {
+			return nil, fmt.Errorf("pool: weights are only supported with policy %q, got %q", "round_robin", policy)
+		}
+		indexByTarget := make(map[string]int, len(targets))
+		for i, target := range targets {
+			indexByTarget[target] = i
+		}
+		for target, weight := range weights {
+			i, found := indexByTarget[target]
+			if !found {
+				return nil, fmt.Errorf("pool: weight configured for unknown target %q", target)
+			}
+			if weight <= 0 {
+				return nil, fmt.Errorf("pool: weight for target %q must be positive, got %d", target, weight)
+			}
+			parsedWeights[i] = weight
+			if weight != 1 {
+				weighted = true
+			}
+		}
+	}
+	activeUp := make([]bool, len(parsedTargets))
+	for i := range activeUp {
+		activeUp[i] = true
+	}
+
 	return &Pool{
 		targets:        parsedTargets,
 		policy:         policy,
+		weights:        parsedWeights,
+		weighted:       weighted,
+		currentWeights: make([]int, len(parsedTargets)),
 		inFlight:       make([]atomic.Int64, len(parsedTargets)),
 		unhealthyUntil: make([]time.Time, len(parsedTargets)),
+		activeUp:       activeUp,
 		cooldown:       30 * time.Second,
 	}, nil
 }
@@ -70,8 +120,43 @@ func (p *Pool) Next() (target *url.URL, index int, ok bool) {
 	case "least_connections":
 		return p.nextLeastConnections()
 	default:
+		if p.weighted {
+			return p.nextWeightedRoundRobin()
+		}
 		return p.nextRoundRobin()
 	}
+}
+
+// nextWeightedRoundRobin implements the smooth weighted round-robin algorithm
+// (as used by nginx): each healthy target's current weight grows by its
+// configured weight, the highest current weight is selected, and the total
+// weight of the healthy targets is subtracted from it. This yields an even
+// interleaving of targets proportional to their weights.
+func (p *Pool) nextWeightedRoundRobin() (*url.URL, int, bool) {
+	p.wrrMu.Lock()
+	defer p.wrrMu.Unlock()
+
+	bestIndex := -1
+	total := 0
+
+	for i := range p.targets {
+		if !p.isHealthy(i) {
+			continue
+		}
+		p.currentWeights[i] += p.weights[i]
+		total += p.weights[i]
+		if bestIndex == -1 || p.currentWeights[i] > p.currentWeights[bestIndex] {
+			bestIndex = i
+		}
+	}
+
+	if bestIndex == -1 {
+		return nil, -1, false
+	}
+
+	p.currentWeights[bestIndex] -= total
+	p.inFlight[bestIndex].Add(1)
+	return p.targets[bestIndex], bestIndex, true
 }
 
 func (p *Pool) nextRoundRobin() (*url.URL, int, bool) {
@@ -150,11 +235,68 @@ func (p *Pool) ReportSuccess(index int) {
 	}
 }
 
+// TargetHealth is the effective health of one upstream target, as the pool sees it.
+type TargetHealth struct {
+	URL     string `json:"url"`
+	Healthy bool   `json:"healthy"`
+}
+
+// Health reports the health of every configured target, in configuration order.
+//
+// A target that failed recently stays down until its cooldown elapses, and a target
+// marked down by active probing stays out of rotation until a probe marks it up, which
+// is exactly the state Next consults; an operator reading this sees the same view the
+// balancer uses. The snapshot copies under the pool's read lock and returns immediately,
+// so polling it does not hold up selection.
+func (p *Pool) Health() []TargetHealth {
+	if p == nil {
+		return nil
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	now := time.Now()
+	health := make([]TargetHealth, len(p.targets))
+	for i, target := range p.targets {
+		health[i] = TargetHealth{
+			URL:     target.String(),
+			Healthy: p.activeUp[i] && !now.Before(p.unhealthyUntil[i]),
+		}
+	}
+
+	return health
+}
+
+// SetActiveHealth records the active health-check verdict for a target. Reporting a target
+// up also clears its passive failure cooldown: the successful probe is the recovery signal,
+// so a recovered backend serves traffic again without waiting for the cooldown to expire.
+// Reporting a target down keeps it out of rotation until a later probe marks it up.
+func (p *Pool) SetActiveHealth(index int, up bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if index < 0 || index >= len(p.activeUp) {
+		return
+	}
+	p.activeUp[index] = up
+	if up {
+		p.unhealthyUntil[index] = time.Time{}
+	}
+}
+
 func (p *Pool) isHealthy(index int) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	if index < 0 || index >= len(p.unhealthyUntil) {
+		return false
+	}
+
+	if !p.activeUp[index] {
 		return false
 	}
 

@@ -57,6 +57,16 @@ type Config struct {
 	Shedding      SheddingConfig      `yaml:"shedding,omitempty"`
 	Cache         CacheConfig         `yaml:"cache,omitempty"`
 	Admin         AdminConfig         `yaml:"admin,omitempty"`
+	CORS          CORSConfig          `yaml:"cors,omitempty"`
+}
+
+// CORSConfig configures cross-origin response headers and preflight handling.
+type CORSConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	AllowedOrigins []string `yaml:"allowed_origins,omitempty"`
+	AllowedMethods []string `yaml:"allowed_methods,omitempty"`
+	AllowedHeaders []string `yaml:"allowed_headers,omitempty"`
+	MaxAge         Duration `yaml:"max_age,omitempty"`
 }
 
 // AdminConfig configures the dedicated administrative HTTP server.
@@ -185,20 +195,41 @@ type ServerConfig struct {
 	// MaxRequestBodyBytes caps the size of incoming request bodies.
 	// Zero (the default) means unlimited.
 	MaxRequestBodyBytes int64 `yaml:"max_request_body_bytes,omitempty"`
+	// TLSCertFile and TLSKeyFile enable HTTPS on the primary listener when both
+	// are set. Setting only one is a validation error.
+	TLSCertFile string `yaml:"tls_cert_file,omitempty"`
+	TLSKeyFile  string `yaml:"tls_key_file,omitempty"`
 }
 
 // RouteConfig specifies upstream routing rules and target destinations.
 type RouteConfig struct {
-	Name        string            `yaml:"name"`
-	PathPrefix  string            `yaml:"path_prefix"`
-	PathRegex   string            `yaml:"path_regex,omitempty"`
-	Methods     []string          `yaml:"methods,omitempty"`
-	Headers     map[string]string `yaml:"headers,omitempty"`
-	Targets     []string          `yaml:"targets"`
-	StripPrefix string            `yaml:"strip_prefix,omitempty"`
-	LB          string            `yaml:"lb,omitempty"`
+	Name       string            `yaml:"name"`
+	PathPrefix string            `yaml:"path_prefix"`
+	PathRegex  string            `yaml:"path_regex,omitempty"`
+	Methods    []string          `yaml:"methods,omitempty"`
+	Headers    map[string]string `yaml:"headers,omitempty"`
+	Targets    []string          `yaml:"targets"`
+	// Weights optionally assigns a relative traffic weight to each target URL.
+	// Only valid with the round_robin policy; omitted targets default to 1.
+	Weights     map[string]int `yaml:"weights,omitempty"`
+	StripPrefix string         `yaml:"strip_prefix,omitempty"`
+	LB          string         `yaml:"lb,omitempty"`
+	// Timeout optionally bounds the whole outbound exchange for this route.
+	// Zero means no per-route timeout.
+	Timeout Duration `yaml:"timeout,omitempty"`
+	// HealthCheck optionally enables active health checking for this route's targets.
+	HealthCheck *HealthCheckConfig `yaml:"health_check,omitempty"`
 	// RateLimit optionally overrides the global rate_limit block for this route.
 	RateLimit *RouteRateLimitConfig `yaml:"rate_limit,omitempty"`
+}
+
+// HealthCheckConfig configures active health checking for a route.
+// Interval, Path, and Timeout default to 10s, "/livez", and 2s when enabled.
+type HealthCheckConfig struct {
+	Enabled  bool     `yaml:"enabled"`
+	Path     string   `yaml:"path,omitempty"`
+	Interval Duration `yaml:"interval,omitempty"`
+	Timeout  Duration `yaml:"timeout,omitempty"`
 }
 
 // TracingConfig configures OpenTelemetry distributed tracing.
@@ -313,6 +344,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: server.idle_timeout: must be positive, got %s", c.Server.IdleTimeout)
 	}
 
+	if (c.Server.TLSCertFile == "") != (c.Server.TLSKeyFile == "") {
+		if c.Server.TLSCertFile == "" {
+			return fmt.Errorf("config: server.tls_cert_file: required when server.tls_key_file is set")
+		}
+		return fmt.Errorf("config: server.tls_key_file: required when server.tls_cert_file is set")
+	}
+
 	if c.Server.MaxRequestBodyBytes < 0 {
 		return fmt.Errorf("config: server.max_request_body_bytes: must be non-negative, got %d", c.Server.MaxRequestBodyBytes)
 	}
@@ -360,6 +398,49 @@ func (c *Config) Validate() error {
 		} else if route.LB != "round_robin" && route.LB != "least_connections" {
 			return fmt.Errorf("config: routes[%d].lb: must be one of round_robin, least_connections; got %q", i, route.LB)
 		}
+
+		if len(route.Weights) > 0 {
+			if route.LB != "round_robin" {
+				return fmt.Errorf("config: routes[%d].weights: only supported with lb %q, got %q", i, "round_robin", route.LB)
+			}
+			knownTargets := make(map[string]struct{}, len(route.Targets))
+			for _, target := range route.Targets {
+				knownTargets[target] = struct{}{}
+			}
+			for target, weight := range route.Weights {
+				if _, ok := knownTargets[target]; !ok {
+					return fmt.Errorf("config: routes[%d].weights[%q]: target is not listed in routes[%d].targets", i, target, i)
+				}
+				if weight <= 0 {
+					return fmt.Errorf("config: routes[%d].weights[%q]: must be positive, got %d", i, target, weight)
+				}
+			}
+		}
+		if hc := route.HealthCheck; hc != nil && hc.Enabled {
+			if hc.Path == "" {
+				hc.Path = "/livez"
+			} else if !strings.HasPrefix(hc.Path, "/") {
+				return fmt.Errorf("config: routes[%d].health_check.path: must start with %q, got %q", i, "/", hc.Path)
+			}
+
+			if hc.Interval < 0 {
+				return fmt.Errorf("config: routes[%d].health_check.interval: must not be negative, got %s", i, hc.Interval)
+			}
+			if hc.Interval == 0 {
+				hc.Interval = Duration(10 * time.Second)
+			}
+
+			if hc.Timeout < 0 {
+				return fmt.Errorf("config: routes[%d].health_check.timeout: must not be negative, got %s", i, hc.Timeout)
+			}
+			if hc.Timeout == 0 {
+				hc.Timeout = Duration(2 * time.Second)
+			}
+
+			if hc.Timeout >= hc.Interval {
+				return fmt.Errorf("config: routes[%d].health_check.timeout: %s must be shorter than interval %s", i, hc.Timeout, hc.Interval)
+			}
+		}
 	}
 
 	switch c.Observability.LogLevel {
@@ -403,6 +484,9 @@ func (c *Config) Validate() error {
 	// only valid in combination with inherited global fields is accepted, and errors
 	// name the route that produced them.
 	for i, route := range c.Routes {
+		if route.Timeout < 0 {
+			return fmt.Errorf("config: routes[%d].timeout: must be non-negative, got %s", i, route.Timeout)
+		}
 		if !route.HasRateLimitOverride() {
 			continue
 		}
@@ -476,6 +560,30 @@ func (c *Config) Validate() error {
 		}
 		if c.Cache.L2TTL <= 0 {
 			return fmt.Errorf("config: cache.l2_ttl: must be positive, got %s", c.Cache.L2TTL)
+		}
+	}
+
+	if c.CORS.Enabled {
+		if len(c.CORS.AllowedOrigins) == 0 {
+			return errors.New("config: cors.allowed_origins: must list at least one origin when cors is enabled")
+		}
+		for i, origin := range c.CORS.AllowedOrigins {
+			if strings.TrimSpace(origin) == "" {
+				return fmt.Errorf("config: cors.allowed_origins[%d]: cannot be empty", i)
+			}
+		}
+		for i, method := range c.CORS.AllowedMethods {
+			if strings.TrimSpace(method) == "" {
+				return fmt.Errorf("config: cors.allowed_methods[%d]: cannot be empty", i)
+			}
+		}
+		for i, header := range c.CORS.AllowedHeaders {
+			if strings.TrimSpace(header) == "" {
+				return fmt.Errorf("config: cors.allowed_headers[%d]: cannot be empty", i)
+			}
+		}
+		if c.CORS.MaxAge < 0 {
+			return fmt.Errorf("config: cors.max_age: must be non-negative, got %s", c.CORS.MaxAge)
 		}
 	}
 
