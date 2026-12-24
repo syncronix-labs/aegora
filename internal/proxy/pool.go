@@ -24,7 +24,10 @@ type Pool struct {
 	inFlight       []atomic.Int64
 	mu             sync.RWMutex
 	unhealthyUntil []time.Time
-	cooldown       time.Duration
+	// activeUp is the active health-check verdict per target. Targets start up and are
+	// only changed by an active checker; routes without health checks never touch it.
+	activeUp []bool
+	cooldown time.Duration
 }
 
 // NewPool parses target URLs, validates the load balancing policy, and initializes
@@ -87,6 +90,10 @@ func NewPoolWithWeights(targets []string, policy string, weights map[string]int)
 			}
 		}
 	}
+	activeUp := make([]bool, len(parsedTargets))
+	for i := range activeUp {
+		activeUp[i] = true
+	}
 
 	return &Pool{
 		targets:        parsedTargets,
@@ -96,6 +103,7 @@ func NewPoolWithWeights(targets []string, policy string, weights map[string]int)
 		currentWeights: make([]int, len(parsedTargets)),
 		inFlight:       make([]atomic.Int64, len(parsedTargets)),
 		unhealthyUntil: make([]time.Time, len(parsedTargets)),
+		activeUp:       activeUp,
 		cooldown:       30 * time.Second,
 	}, nil
 }
@@ -227,18 +235,19 @@ func (p *Pool) ReportSuccess(index int) {
 	}
 }
 
-// TargetHealth is the passive health of one upstream target, as the pool sees it.
+// TargetHealth is the effective health of one upstream target, as the pool sees it.
 type TargetHealth struct {
 	URL     string `json:"url"`
 	Healthy bool   `json:"healthy"`
 }
 
-// Health reports the passive health of every configured target, in configuration order.
+// Health reports the health of every configured target, in configuration order.
 //
-// A target that failed recently stays down until its cooldown elapses, which is exactly the
-// state Next consults; an operator reading this sees the same view the balancer uses.
-// The snapshot copies under the pool's read lock and returns immediately, so polling it
-// does not hold up selection.
+// A target that failed recently stays down until its cooldown elapses, and a target
+// marked down by active probing stays out of rotation until a probe marks it up, which
+// is exactly the state Next consults; an operator reading this sees the same view the
+// balancer uses. The snapshot copies under the pool's read lock and returns immediately,
+// so polling it does not hold up selection.
 func (p *Pool) Health() []TargetHealth {
 	if p == nil {
 		return nil
@@ -252,11 +261,31 @@ func (p *Pool) Health() []TargetHealth {
 	for i, target := range p.targets {
 		health[i] = TargetHealth{
 			URL:     target.String(),
-			Healthy: !now.Before(p.unhealthyUntil[i]),
+			Healthy: p.activeUp[i] && !now.Before(p.unhealthyUntil[i]),
 		}
 	}
 
 	return health
+}
+
+// SetActiveHealth records the active health-check verdict for a target. Reporting a target
+// up also clears its passive failure cooldown: the successful probe is the recovery signal,
+// so a recovered backend serves traffic again without waiting for the cooldown to expire.
+// Reporting a target down keeps it out of rotation until a later probe marks it up.
+func (p *Pool) SetActiveHealth(index int, up bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if index < 0 || index >= len(p.activeUp) {
+		return
+	}
+	p.activeUp[index] = up
+	if up {
+		p.unhealthyUntil[index] = time.Time{}
+	}
 }
 
 func (p *Pool) isHealthy(index int) bool {
@@ -264,6 +293,10 @@ func (p *Pool) isHealthy(index int) bool {
 	defer p.mu.RUnlock()
 
 	if index < 0 || index >= len(p.unhealthyUntil) {
+		return false
+	}
+
+	if !p.activeUp[index] {
 		return false
 	}
 

@@ -24,7 +24,8 @@ type RouteConfig struct {
 	StripPrefix      string
 	LBPolicy         string
 	// Timeout bounds the whole outbound exchange for the route when positive.
-	Timeout time.Duration
+	Timeout     time.Duration
+	HealthCheck *HealthCheckConfig
 }
 
 // Router matches incoming HTTP requests to configured backend routes based on
